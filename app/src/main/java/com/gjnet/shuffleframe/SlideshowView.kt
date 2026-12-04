@@ -14,6 +14,7 @@ import android.graphics.RenderEffect
 import android.graphics.Shader
 import android.net.Uri
 import android.os.Build
+import android.text.format.DateUtils
 import android.util.TypedValue
 import android.view.GestureDetector
 import android.view.Gravity
@@ -25,10 +26,12 @@ import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.TextView
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.google.android.material.slider.Slider
@@ -151,6 +154,21 @@ class SlideshowView(context: Context) : FrameLayout(context) {
     private val volumeValue: TextView = overlay.findViewById(R.id.volume_value)
     /** Level the speaker button restores after muting. */
     private var unmuteVolume = 50
+    private val seekBar: View = overlay.findViewById(R.id.seek_bar)
+    private val seekSlider: Slider = overlay.findViewById(R.id.seek_slider)
+    private val seekPosition: TextView = overlay.findViewById(R.id.seek_position)
+    private val seekLength: TextView = overlay.findViewById(R.id.seek_length)
+    /** The seek bar is being dragged: the video waits, can't end, and the ticks leave the thumb alone. */
+    private var seeking = false
+    /** The video the drag started on; a drag never seeks another one. */
+    private var seekItem: PlayItem? = null
+    /** Keeps the seek bar up to date while the controls are up. */
+    private val seekTick = object : Runnable {
+        override fun run() {
+            syncSeekBar()
+            if (overlay.visibility == VISIBLE) postDelayed(this, 250)
+        }
+    }
 
     private var current: PlayItem? = null
     /** The item actually on screen (current may still be loading). */
@@ -231,6 +249,26 @@ class SlideshowView(context: Context) : FrameLayout(context) {
             setVolume(if (v > 0) 0 else unmuteVolume)
         }
         syncVolumeControls()
+        seekSlider.setLabelFormatter { clock(it.toLong()) }  // also what TalkBack reads
+        seekSlider.addOnChangeListener { _, value, fromUser ->
+            if (!fromUser || !seekingShown()) return@addOnChangeListener
+            seekPosition.text = clock(value.toLong())
+            player?.seekTo(value.toLong())
+        }
+        seekSlider.addOnSliderTouchListener(object : Slider.OnSliderTouchListener {
+            override fun onStartTrackingTouch(slider: Slider) {
+                seeking = true
+                seekItem = shown
+                // Caught mid fade-out: bring the controls back so the bar stays under the finger.
+                setOverlayVisible(true)
+                removeCallbacks(hideOverlay)
+                // Frames from the nearest key frame keep up with the finger; the video waits meanwhile.
+                player?.setSeekParameters(SeekParameters.CLOSEST_SYNC)
+                player?.playWhenReady = false
+            }
+            override fun onStopTrackingTouch(slider: Slider) =
+                endSeek(if (seekingShown()) slider.value.toLong() else null)
+        })
         overlay.findViewById<View>(R.id.remove_cancel).setOnClickListener { showRemovePanel(false) }
         overlay.findViewById<View>(R.id.remove_in_photos).setOnClickListener { removeInGooglePhotos() }
         overlay.findViewById<View>(R.id.remove_hide).setOnClickListener { hideCurrent() }
@@ -253,13 +291,13 @@ class SlideshowView(context: Context) : FrameLayout(context) {
     /**
      * A sideways swipe that starts on a control (Back, Next, play/pause, the top buttons) still
      * changes the photo: once the finger moves sideways past the touch slop, the swipe is taken from
-     * the control. Not on the volume bar, which owns its drags, nor on the open remove panel.
+     * the control. Not on the volume or seek bar, which own their drags, nor on the open remove panel.
      */
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 swipeDown?.recycle()
-                swipeDown = if (overlay.visibility == VISIBLE && !hit(volumeBar, ev) &&
+                swipeDown = if (overlay.visibility == VISIBLE && !hit(volumeBar, ev) && !hit(seekBar, ev) &&
                     !(removePanel.visibility == VISIBLE && hit(removePanel, ev))) MotionEvent.obtain(ev) else null
             }
             MotionEvent.ACTION_MOVE -> swipeDown?.let { down ->
@@ -330,6 +368,11 @@ class SlideshowView(context: Context) : FrameLayout(context) {
         slots.forEach { it.motion?.pause() }
         // Off screen the fade-out never runs: come back without the controls up.
         removeCallbacks(hideOverlay)
+        removeCallbacks(seekTick)
+        seeking = false
+        seekItem = null
+        player?.setSeekParameters(SeekParameters.EXACT)
+        seekBar.visibility = GONE
         closePanel()
         // A hold lasts only while on screen.
         if (pausedByHold && paused) togglePause()
@@ -485,7 +528,10 @@ class SlideshowView(context: Context) : FrameLayout(context) {
         val cap = prefs.maxVideoSeconds * 1000L
         while (true) {
             delay(250)
-            if (videoError || p.playbackState == Player.STATE_ENDED) break
+            if (videoError) break
+            // Dragged to the end: it ends once the finger lets go, not under it.
+            if (seeking) continue
+            if (p.playbackState == Player.STATE_ENDED) break
             if (cap > 0 && p.currentPosition >= cap) break
         }
         if (videoError) {
@@ -687,7 +733,8 @@ class SlideshowView(context: Context) : FrameLayout(context) {
 
     private fun togglePause() {
         paused = !paused
-        player?.playWhenReady = !paused
+        // Not mid-drag on the seek bar (a hold can end then): the drag's end starts it.
+        if (!seeking) player?.playWhenReady = !paused
         slots.forEach { if (paused) it.motion?.pause() else it.motion?.resume() }
         pauseButton.setImageResource(if (paused) R.drawable.ic_play else R.drawable.ic_pause)
         updateInfo()
@@ -710,6 +757,8 @@ class SlideshowView(context: Context) : FrameLayout(context) {
             if (overlay.visibility != VISIBLE) overlay.alpha = 0f
             overlay.visibility = VISIBLE
             overlay.animate().alpha(1f).setDuration(200).start()
+            removeCallbacks(seekTick)
+            seekTick.run()
             pokeOverlay()
         } else {
             closePanel()
@@ -732,6 +781,54 @@ class SlideshowView(context: Context) : FrameLayout(context) {
         volumeButton.setImageResource(if (v == 0) R.drawable.ic_volume_off else R.drawable.ic_volume)
         volumeButton.contentDescription = context.getString(if (v == 0) R.string.cd_unmute else R.string.cd_mute)
     }
+
+    /** Length the video plays for: all of it, or up to the Video length setting. 0 if not known yet. */
+    private fun videoLength(): Long {
+        val d = player?.duration ?: C.TIME_UNSET
+        if (d == C.TIME_UNSET || d <= 0) return 0
+        val cap = prefs.maxVideoSeconds * 1000L
+        return if (cap > 0) minOf(d, cap) else d
+    }
+
+    /** Shows the seek bar while a video is on screen (not while the next one loads), at its position. */
+    private fun syncSeekBar() {
+        val p = player
+        val item = shown
+        val length = videoLength()
+        if (p == null || item == null || item.type != MediaType.VIDEO || current !== item || length <= 0) {
+            if (seeking) endSeek(null)
+            seekBar.visibility = GONE
+            return
+        }
+        seekBar.visibility = VISIBLE
+        seekLength.text = clock(length)
+        if (seeking) return
+        val pos = p.currentPosition.coerceIn(0, length)
+        // valueTo first, so the value is never out of range when the slider checks it.
+        if (seekSlider.valueTo != length.toFloat()) {
+            seekSlider.value = 0f
+            seekSlider.valueTo = length.toFloat()
+        }
+        seekSlider.value = pos.toFloat()
+        seekPosition.text = clock(pos)
+    }
+
+    /** Lets go of the seek bar: an exact seek to [to] (if still on the video), and playback carries on. */
+    private fun endSeek(to: Long?) {
+        seeking = false
+        seekItem = null
+        player?.let {
+            it.setSeekParameters(SeekParameters.EXACT)
+            if (to != null) it.seekTo(to)
+            it.playWhenReady = !paused
+        }
+        pokeOverlay()
+    }
+
+    /** The video the drag started on is still the one on screen. */
+    private fun seekingShown() = seekItem != null && seekItem === shown && current === shown
+
+    private fun clock(ms: Long) = DateUtils.formatElapsedTime(ms / 1000)
 
     private fun pokeOverlay() {
         removeCallbacks(hideOverlay)

@@ -45,6 +45,8 @@ Google Photos albums (photos and videos), kept in sync automatically.
 - **Controls**: a tap on the left half of the slideshow goes back, on the right half forward
   (swipes work too, even ones that start on a control); either shows the controls, with *‹ Back* / *Next ›* hints in the middle of
   each half and play/pause in the centre. A tap in the centre only shows the controls.
+  While a video plays, the controls also have a seek bar (tap or drag; the video waits while
+  you drag), which runs to the *Video length* limit when one is set.
 - **Frame mode** (`FrameService`): whenever the screen turns off, the slideshow turns it back on
   over the lock screen (via a full-screen notification, like an alarm clock), if the conditions
   in Settings allow: battery at least N % or charging, not in battery saver, optionally not in

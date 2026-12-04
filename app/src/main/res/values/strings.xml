@@ -87,6 +87,7 @@
     <string name="cd_mute">Mute videos</string>
     <string name="cd_unmute">Unmute videos</string>
     <string name="cd_video_volume">Video volume</string>
+    <string name="cd_video_position">Video position</string>
     <string name="cd_remove">Remove this item</string>
     <string name="remove_item_title">Remove this from the slideshow?</string>
     <string name="remove_in_photos">Remove from album in Google Photos</string>
